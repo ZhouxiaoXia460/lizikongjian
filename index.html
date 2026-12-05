@@ -2685,6 +2685,21 @@
                 </div>
             </div>
 
+            <div class="bg-white rounded-2xl border border-[#F5DEC2] p-4 mb-4">
+                <div class="flex items-center gap-3">
+                    <span class="text-xl">💾</span>
+                    <div class="flex-1">
+                        <p class="text-sm font-semibold text-[#5E3A20]">数据备份（纯本机）</p>
+                        <p class="text-[11px] text-[#B08968] mt-0.5">导出本机该空间全部数据：聊天/手帐/真心话/备忘/倒数日/账目等，聊天记录完整不截断。换设备：导出文件发微信，在另一台设备导入即可</p>
+                    </div>
+                </div>
+                <div class="flex gap-2 mt-3">
+                    <button onclick="exportAllData()" class="flex-1 py-2.5 rounded-xl text-sm font-semibold text-[#85532E] bg-[#FFF4E5] border border-[#F5DEC2] active:scale-95 transition-transform">📤 导出备份</button>
+                    <button onclick="triggerImportFile()" class="flex-1 py-2.5 rounded-xl text-sm font-semibold text-[#85532E] bg-[#FFF4E5] border border-[#F5DEC2] active:scale-95 transition-transform">📥 导入备份</button>
+                </div>
+                <input type="file" id="liziImportFile" accept=".json,application/json" class="hidden" onchange="importAllData(this)">
+            </div>
+
             <button onclick="saveSettings()" class="w-full btn-primary py-4 rounded-2xl font-semibold text-base mb-4 shadow-lg">💾 保存设置</button>
             
             <div class="text-center">
@@ -2936,7 +2951,7 @@
                 <span class="nav-label text-xs text-[#B08968]">首页</span>
             </button>
             <button onclick="switchTab('chat')" class="nav-item flex flex-col items-center gap-0.5 px-1 py-1" data-tab="chat" aria-label="聊天">
-                <span class="nav-icon text-xl text-[#B08968]" id="navChatIcon">🍅<span class="nav-unread-dot" id="navUnread-chat"></span></span>
+                <span class="nav-icon text-xl text-[#B08968]" id="navChatIcon"><span id="navChatEmoji">💬</span><span class="nav-unread-dot" id="navUnread-chat"></span></span>
                 <span class="nav-label text-xs text-[#B08968]">聊天</span>
             </button>
             <button onclick="switchTab('journal')" class="nav-item flex flex-col items-center gap-0.5 px-1 py-1" data-tab="journal" aria-label="手帐">
@@ -3686,6 +3701,31 @@
                     return '网关拒绝访问(HTTP 403)：你是双击直接打开的网页(file://)，腾讯云不接受这种来源。请用本地服务器打开——双击项目文件夹里的「启动栗子空间.bat」，或用 VS Code 的 Live Server，然后访问 http://localhost:8000/index.html';
                 }
                 return '网关拒绝访问(HTTP 403)：页面来源 ' + where + ' 不在云环境的放行名单里（默认只放行 localhost）。本地调试请改用 http://localhost 打开；要让对方手机访问，需先把部署域名加入云开发控制台的安全域名/来源白名单';
+            },
+            // 轻量探测：Range 只取快照头部 256 字节比对 _updatedAt（省流量省资源点）
+            // 返回 { skip:true } 未变化 | { skip:false, text } 200 全量已到手可直接复用 | { skip:false } 走全量
+            async _gatewayProbeUpdated(cloudPath, knownTs) {
+                try {
+                    const resp = await fetch(this._gatewayObjectUrl(cloudPath), {
+                        method: 'GET',
+                        headers: { 'Authorization': this._gwAuthHeader(), 'Range': 'bytes=0-255' },
+                        cache: 'no-store'
+                    });
+                    if (resp.status === 206) {
+                        const head = await resp.text();
+                        const m = /"_updatedAt"\s*:\s*(\d+)/.exec(head);
+                        if (m && String(knownTs) === m[1]) return { skip: true };
+                        return { skip: false };
+                    }
+                    if (resp.status === 200) {
+                        // 服务端忽略 Range 直接给全量：响应体复用，不重复下载
+                        const text = await resp.text();
+                        const m2 = /"_updatedAt"\s*:\s*(\d+)/.exec(text.slice(0, 256));
+                        if (m2 && String(knownTs) === m2[1]) return { skip: true };
+                        return { skip: false, text: text };
+                    }
+                    return { skip: false };
+                } catch (e) { return { skip: false }; }
             },
             async _gatewayUpload(cloudPath, jsonStr) {
                 let resp;
@@ -4581,6 +4621,7 @@
                         }
                     }
 
+                    this._lastSnapTs = snapshot._updatedAt; // 本机刚推完，记下云端版本供下次探测比对
                     this.state.status = ((TCB_CONFIG.publishKey || this.state.signedIn) ? 'ready' : 'pseudo_local_ready');
                     this.state.lastSyncAt = Date.now();
                     this.state.diagnostics.lastPushOk = true;
@@ -4613,8 +4654,21 @@
 
                     let snapshot;
                     if (TCB_CONFIG.publishKey) {
+                        // 轻量探测：云端快照没变化就跳过全量下载（2026-11-28 优化，省流量省资源点）
+                        let probeText = null;
+                        if (this._lastSnapTs) {
+                            const probe = await this._gatewayProbeUpdated(cloudPath, this._lastSnapTs);
+                            if (probe && probe.skip) {
+                                this.state.status = 'ready';
+                                this.state.lastSyncAt = Date.now();
+                                this.state.diagnostics.lastPullOk = true;
+                                this.state.diagnostics.lastPullError = null;
+                                return { ok: true, skipped: true, tip: '云端无更新' };
+                            }
+                            if (probe && probe.text) probeText = probe.text;
+                        }
                         // 网关直连通道（推荐）：直接 GET 快照 JSON
-                        const text = await this._gatewayDownload(cloudPath);
+                        const text = (probeText !== null) ? probeText : await this._gatewayDownload(cloudPath);
                         if (text === null) {
                             throw new Error('云端快照文件不存在：' + cloudPath + '（还没人上传过数据，请先点"立即同步到云端"）');
                         }
@@ -4657,6 +4711,7 @@
                     this.state.lastSyncAt = Date.now();
                     this.state.diagnostics.lastPullOk = true;
                     this.state.diagnostics.lastPullError = null;
+                    this._lastSnapTs = (snapshot && snapshot._updatedAt) || this._lastSnapTs || Date.now(); // 记录已见版本，下次探测比对
                     return { ok: true, data: data, meta: { updatedAt: snapshot && snapshot._updatedAt, updatedBy: snapshot && snapshot._updatedBy } };
                 } catch (e) {
                     this.state.status = 'error';
@@ -5831,10 +5886,12 @@
 
                 if (msg.type === 'poke') {
                     const pokeIcon = getAvatarConfig(appData.users[msg.senderId]?.avatar).emoji;
+                    // 昵称实时取用户表（TA 改昵称后历史戳一戳也显示最新名字），旧字段只做兜底
+                    const _pokeSender = (appData.users[msg.senderId] && appData.users[msg.senderId].nickname) || msg.senderName || '对方';
                     return `${dayChip}<div class="stagger-item relative" ${delayStyle}>
                         <div class="text-center py-2">
                             <span class="inline-block px-5 py-2 rounded-full bg-gradient-to-r from-[#FFF4E5] to-[#FFE8CC] text-[#A66D3A] text-xs font-semibold shadow-sm border border-[#F5DEC2]">
-                                ${pokeIcon} ${isSelf ? '你' : escapeHtml(msg.senderName)} 戳了戳对方 💫
+                                ${pokeIcon} ${isSelf ? '你' : escapeHtml(_pokeSender)} 戳了戳对方 💫
                             </span>
                             ${canDelete ? `<button onclick="deleteChatMessage('${msg.id}')" title="删除" class="absolute top-1 right-1 del-btn !px-1.5 !py-1 text-[10px] opacity-0 hover:opacity-100">🗑</button>` : ''}
                         </div>
@@ -5942,6 +5999,7 @@
             showToast('正在同步最新内容...');
             try {
                 const pullRes = await CloudSync.pull('spaces');
+                if (pullRes && pullRes.skipped) { showToast('已是最新'); return; }
                 if (pullRes && pullRes.ok && pullRes.data && typeof pullRes.data === 'object') {
                     // 全量合并：聊天之外，手账/备忘/倒数日/动态也一并同步
                     const hasNew = mergeCloudSnapshot(pullRes.data);
@@ -7326,14 +7384,11 @@
             showToast('已取消约定');
         }
 
-        // 底部导航的主题细节：聊天图标显示"对方的果子"（栗子找柿子聊 → 🍅）
+        // 底部导航聊天图标已统一为 💬（与首页聊天入口一致）；emoji 放在内层 span，
+        // 未读红点 navUnread-chat 常驻 DOM，updateUnreadBadges() 可正常点亮
         function refreshBottomNavTheme() {
-            const chatIcon = document.getElementById('navChatIcon');
-            if (!chatIcon) return;
-            try {
-                const partner = getPartnerUser();
-                chatIcon.textContent = partner ? getAvatarEmoji(partner.id) : '🍅';
-            } catch (e) { chatIcon.textContent = '🍅'; }
+            const emoji = document.getElementById('navChatEmoji');
+            if (emoji && emoji.textContent !== '💬') emoji.textContent = '💬';
         }
 
         // 🔴 未读筛选开关：只显示本次进页后 TA 新加的日期
@@ -13100,7 +13155,7 @@ function _pushFloor(out, T, P, S, theme, sp, G, night) {
     // ==================== 云端快照全量合并 ====================
     // 策略：数组类按 id 补缺；手账按 updateTime 新者胜（评论也会更新该字段，评论因此能同步）；
     // 备忘条目的勾选状态、清单名称/图标按"云端为准"（拉取即表示接受对方最新状态）；
-    // users / 基础信息沿用原规则。返回是否有任何变化。
+    // users：按 profileUpdatedAt 新者胜（2026-11-28 起，昵称/头像改动可同步）；基础信息本地为空才采用。返回是否有任何变化。
     // ==================== 动态保留期（省额度） ====================
     // 空间动态只保留最近 7 天，更早的自动删除：本机启动、新增动态、每次云合并时都会清一次，
     // 防止旧快照把过期动态反复带回云端（快照体积与同步流量随之变小）。
@@ -13363,7 +13418,8 @@ function _pushFloor(out, T, P, S, theme, sp, G, night) {
             }
         }
 
-        // 3. 合并 users：本地缺的补上；对方「已加入」的状态和资料也要从远端同步下来
+        // 3. 合并 users：本地缺的补上；对方「已加入」的状态和资料也要从远端同步下来；
+        //    资料改动（昵称/头像）：按 profileUpdatedAt 新者胜——哪台设备最后保存的设置，全空间一致（2026-11-28 修复旧昵称）
         if (remoteData.users && typeof remoteData.users === 'object') {
             if (!appData.users || typeof appData.users !== 'object') appData.users = {};
             Object.keys(remoteData.users).forEach(uid => {
@@ -13375,7 +13431,16 @@ function _pushFloor(out, T, P, S, theme, sp, G, night) {
                     return;
                 }
                 const lu = appData.users[uid];
-                if (uid !== appData.currentUserId && ru.joined && !lu.joined) {
+                const rTs = ru.profileUpdatedAt || 0;
+                const lTs = lu.profileUpdatedAt || 0;
+                if (rTs > 0 && rTs > lTs) {
+                    // 远端带资料时间戳且更新 → 整体采纳（含自己在另一台设备上改的昵称）
+                    if (JSON.stringify(ru) !== JSON.stringify(lu)) {
+                        appData.users[uid] = ru;
+                        changed = true;
+                    }
+                } else if (rTs === 0 && uid !== appData.currentUserId && ru.joined && !lu.joined) {
+                    // 旧数据（无时间戳）沿用原规则
                     appData.users[uid] = ru;
                     changed = true;
                 }
@@ -13482,7 +13547,7 @@ function _pushFloor(out, T, P, S, theme, sp, G, night) {
     let _autoSyncBusy = false;
     let _lastHeartbeatPush = Date.now();
     const AUTO_SYNC_INTERVAL_MS = 40000;      // 常规同步节奏（40秒：手动刷新仍即时，自动同步省流量）
-    const AUTO_SYNC_HEARTBEAT_MS = 5 * 60000; // 无变化时也定期把本机全集写回，兜底防覆盖
+    const AUTO_SYNC_HEARTBEAT_MS = 15 * 60000; // 无变化时也定期把本机全集写回，兜底防覆盖（探测优化后从5分钟放宽，进一步省额度）
 
     async function autoSyncTick() {
         if (_autoSyncBusy) return;
@@ -13493,7 +13558,13 @@ function _pushFloor(out, T, P, S, theme, sp, G, night) {
         _autoSyncBusy = true;
         try {
             const res = await CloudSync.pull('spaces');
-            if (res && res.ok && res.data && typeof res.data === 'object') {
+            if (res && res.ok && res.skipped) {
+                // 云端快照没变化（探测跳过）：不发其他流量，只保留心跳兜底
+                if (Date.now() - _lastHeartbeatPush > AUTO_SYNC_HEARTBEAT_MS) {
+                    _lastHeartbeatPush = Date.now();
+                    CloudSync.forcePush();
+                }
+            } else if (res && res.ok && res.data && typeof res.data === 'object') {
                 const changed = mergeCloudSnapshot(res.data);
                 if (changed) {
                     saveData(); // 本地落盘 + 节流推回云端（写回全集）
@@ -13682,9 +13753,10 @@ function _pushFloor(out, T, P, S, theme, sp, G, night) {
         const dnd = document.getElementById('settingDNDCheck').checked;
         
         if (spaceName) appData.spaceName = spaceName;
-        if (myName && getCurrentUser()) {
-            appData.users[appData.currentUserId].nickname = myName;
-        }
+        // 昵称/头像改动打时间戳：云合并按 profileUpdatedAt 新者胜，对方设备才能拿到最新昵称（2026-11-28 修复旧昵称）
+        const currentUser = getCurrentUser();
+        let _profileChanged = false;
+        if (myName && currentUser && currentUser.nickname !== myName) { currentUser.nickname = myName; _profileChanged = true; }
         if (togetherDate) {
             // 只在真的改动了日期时打时间戳，避免每次保存设置都白白触发对方同步
             if (appData.togetherDate !== togetherDate) {
@@ -13695,8 +13767,8 @@ function _pushFloor(out, T, P, S, theme, sp, G, night) {
         appData.settings.dnd = dnd;
 
         // 头像
-        const currentUser = getCurrentUser();
-        if (currentUser && _settingsTempMyAvatar) currentUser.avatar = _settingsTempMyAvatar;
+        if (currentUser && _settingsTempMyAvatar && currentUser.avatar !== _settingsTempMyAvatar) { currentUser.avatar = _settingsTempMyAvatar; _profileChanged = true; }
+        if (_profileChanged && currentUser) currentUser.profileUpdatedAt = Date.now();
 
         saveData();
         renderApp();
@@ -13841,6 +13913,23 @@ function _pushFloor(out, T, P, S, theme, sp, G, night) {
         function _truthUserName(uid) {
             const u = appData.users && appData.users[uid];
             return u ? (u.nickname || '对方') : '对方';
+        }
+        // 回复者显示名：优先取用户「当前昵称」（改名后历史回复跟着更新），用户记录不在时才回退发送时存的快照名
+        function _truthReplyerName(rp) {
+            if (!rp) return '对方';
+            const u = appData.users && appData.users[rp.userId];
+            if (u && u.nickname) return u.nickname;
+            return rp.userName || '对方';
+        }
+        // 回复目标显示名：目标是答某人的回答 → 取回答者当前昵称；目标是某条回复 → 取该回复者当前昵称；都取不到再回退快照名
+        function _truthReplyToName(rec, rt) {
+            if (!rt) return '';
+            if (rt.id && rt.id.indexOf('ans_') === 0) return _truthUserName(rt.id.slice(4));
+            if (rec && Array.isArray(rec.replies)) {
+                const t = rec.replies.find(function (x) { return x && x.id === rt.id; });
+                if (t) return _truthReplyerName(t);
+            }
+            return rt.name || '';
         }
         function _truthTimeStr(ts) {
             const d = new Date(ts || Date.now());
@@ -14167,13 +14256,13 @@ function _pushFloor(out, T, P, S, theme, sp, G, night) {
         function _truthReplyHtml(rec, rp, preMark) {
             const me = appData.currentUserId;
             const isNew = rp && rp.userId !== me && (rp.time || 0) > preMark;
-            const replyLine = (rp.replyTo && rp.replyTo.name) ? '<p class="text-[11px] text-[#A66D3A] mb-1.5 bg-[#FFF4E5] border border-[#F5DEC2] rounded-lg px-2 py-0.5 inline-block">↩ 回复 @' + escapeHtml(rp.replyTo.name) + '</p><br>' : '';
+            const replyLine = (rp.replyTo && rp.replyTo.name) ? '<p class="text-[11px] text-[#A66D3A] mb-1.5 bg-[#FFF4E5] border border-[#F5DEC2] rounded-lg px-2 py-0.5 inline-block">↩ 回复 @' + escapeHtml(_truthReplyToName(rec, rp.replyTo)) + '</p><br>' : '';
             return '<div class="flex gap-2">' +
                 renderAvatar(rp.userId, 'w-6 h-6 flex-shrink-0') +
                 '<div class="flex-1 min-w-0">' +
                 '<div class="rounded-xl px-3 py-2 border ' + (isNew ? 'border-[#F0A986]' : 'border-[#F5DEC2]') + ' bg-white/70">' +
                 '<div class="flex items-center justify-between gap-2 mb-1">' +
-                '<p class="text-[11px] font-semibold text-[#5E3A20] flex items-center gap-1.5 min-w-0">' + escapeHtml(rp.userName || _truthUserName(rp.userId)) +
+                '<p class="text-[11px] font-semibold text-[#5E3A20] flex items-center gap-1.5 min-w-0">' + escapeHtml(_truthReplyerName(rp)) +
                 (isNew ? '<span class="unread-new-chip" style="padding:1px 5px;font-size:9px;flex-shrink:0;">新</span>' : '') + '</p>' +
                 '<div class="flex items-center gap-1 flex-shrink-0">' +
                 '<button onclick="event.stopPropagation(); truthSetReply(\'' + rec.id + '\', \'' + rp.id + '\')" class="del-btn !px-1.5 !py-0.5 text-[10px]" title="回复这条">回复</button>' +
@@ -14279,7 +14368,7 @@ function _pushFloor(out, T, P, S, theme, sp, G, night) {
                 toName = _truthUserName(toId.slice(4));
             } else if (Array.isArray(rec.replies)) {
                 const t = rec.replies.find(function (x) { return x && x.id === toId; });
-                if (t) toName = t.userName || _truthUserName(t.userId);
+                if (t) toName = _truthReplyerName(t); // 当前昵称优先，改名后回复目标也显示新名字
             }
             truthState.reply = { recId: recId, toId: toId || '', toName: toName };
             const box = document.getElementById('truthReplyBox_' + recId);
@@ -14472,16 +14561,78 @@ function _pushFloor(out, T, P, S, theme, sp, G, night) {
         showToast('空间已解散');
     }
 
-    function exportAllData() {
-        const dataStr = JSON.stringify(appData, null, 2);
-        const blob = new Blob([dataStr], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `栗子空间_备份_${new Date().toLocaleDateString()}.json`;
-        a.click();
-        URL.revokeObjectURL(url);
-        showToast('数据导出成功');
+    async function exportAllData() {
+        try {
+            const payload = Object.assign({}, appData, { _liziBackup: true, _exportedAt: Date.now() });
+            const dataStr = JSON.stringify(payload, null, 2);
+            const d = new Date();
+            const pad = function (n) { return String(n).padStart(2, '0'); };
+            const fname = '栗子空间_备份_' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '_' + pad(d.getHours()) + pad(d.getMinutes()) + '.json';
+            // 优先：系统「另存为」对话框（可自选文件夹/文件名），桌面 Chrome/Edge 支持
+            if (typeof window.showSaveFilePicker === 'function') {
+                try {
+                    const handle = await window.showSaveFilePicker({
+                        suggestedName: fname,
+                        types: [{ description: '栗子空间备份', accept: { 'application/json': ['.json'] } }]
+                    });
+                    const w = await handle.createWritable();
+                    await w.write(new Blob([dataStr], { type: 'application/json' }));
+                    await w.close();
+                    showToast('📤 备份已保存（本机全量数据，含完整聊天记录）');
+                    return;
+                } catch (pickErr) {
+                    if (pickErr && pickErr.name === 'AbortError') { showToast('已取消导出'); return; } // 用户关掉对话框就不再下载
+                    // 其他异常（权限等）→ 走下面兜底下载
+                }
+            }
+            // 兜底：直接下载到浏览器下载目录（手机端走这里）
+            const blob = new Blob([dataStr], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = fname;
+            a.click();
+            setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+            showToast('📤 备份已导出到下载目录');
+        } catch (e) { showToast('导出失败：' + ((e && e.message) || e)); }
+    }
+
+    // 导入备份：选择文件入口
+    function triggerImportFile() {
+        const inp = document.getElementById('liziImportFile');
+        if (!inp) { showToast('导入组件未就绪，请刷新页面重试'); return; }
+        inp.value = '';
+        inp.click();
+    }
+
+    // 导入备份：校验 → 二次确认 → 覆盖本机数据 → 迁移补字段 → 保存（自动云同步）→ 刷新
+    function importAllData(inp) {
+        const file = inp && inp.files && inp.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = function () {
+            let obj = null;
+            try { obj = JSON.parse(String(reader.result)); } catch (e) { obj = null; }
+            const looksValid = obj && typeof obj === 'object' && (obj._liziBackup === true || (obj.users && typeof obj.users === 'object' && obj.currentUserId));
+            if (!looksValid) { showToast('❌ 不是有效的栗子空间备份文件'); return; }
+            const when = obj._exportedAt ? new Date(obj._exportedAt).toLocaleString('zh-CN') : '未知时间（旧版导出）';
+            const spaceMark = obj.spaceId ? ('空间 ' + String(obj.spaceId).slice(0, 12)) : '未标注空间';
+            if (!confirm('导入备份会覆盖本机当前数据！\r\n\r\n· 备份导出时间：' + when + '\r\n· 备份所属：' + spaceMark + '\r\n· 本机当前数据将被替换（建议先导出一份留底）\r\n· 导入后会自动同步到云端\r\n\r\n确定继续吗？')) { inp.value = ''; return; }
+            try {
+                const clean = Object.assign({}, obj);
+                delete clean._liziBackup; delete clean._exportedAt;
+                appData = clean;
+                migrateData();
+                saveData();
+                showToast('📥 备份已导入，正在刷新…');
+                setTimeout(function () { location.reload(); }, 800);
+            } catch (e) {
+                showToast('导入失败：' + ((e && e.message) || e));
+                inp.value = '';
+            }
+        };
+        reader.onerror = function () { showToast('读取文件失败，请重试'); inp.value = ''; };
+        try { reader.readAsText(file, 'utf-8'); } catch (e) { showToast('读取文件失败：' + ((e && e.message) || e)); inp.value = ''; }
     }
 
     function copyInviteCode() {
@@ -14516,7 +14667,7 @@ function _pushFloor(out, T, P, S, theme, sp, G, night) {
             'switchTab', 'showPage', 'renderApp',
             'selectCreateAvatar', 'selectJoinAvatar', 'createSpace', 'joinSpace', 'syncInviteToCloud',
             'selectSettingMyAvatar', 'updateAvatarPickerHighlight',
-            'saveSettings', 'dissolveSpace', 'leaveSpace', 'copyInviteCode', 'fallbackCopyText', 'exportAllData',
+            'saveSettings', 'dissolveSpace', 'leaveSpace', 'copyInviteCode', 'fallbackCopyText', 'exportAllData', 'triggerImportFile', 'importAllData',
             'handleJournalSearch', 'openJournalForm', 'cancelJournalForm', 'saveJournal',
             'locateJournalDate', 'clearJournalDateLocate', 'editJournal', 'toggleJournalPin',
             'viewJournalDetail', 'closeJournalDetail', 'deleteCurrentJournal',

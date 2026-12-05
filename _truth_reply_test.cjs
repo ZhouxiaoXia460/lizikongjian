@@ -285,6 +285,54 @@ console.log('--- 场景 G：徽章 DOM 更新（99+ 与清零） ---');
     assert(els.truthNewDot.classList.contains('hidden') && els.truthHomeDot.classList.contains('hidden'), '清零后角标隐藏');
 }
 
+console.log('--- 场景 H：改名后历史回复显示「当前昵称」而非发送时快照 ---');
+{
+    const T0 = freshSpace();
+    S.appData.readMarks.u1 = { _initAt: T0, chatAt: 0, truthAt: T0, jRead: {}, cdSeen: {}, memoSeen: {} };
+    // 对齐昵称快照：当时 u1=阿栗 / u2=甜甜
+    S.appData.users.u1.nickname = '阿栗';
+    S.appData.users.u2.nickname = '甜甜';
+    S.appData.truthQA.push({
+        id: 'rec_h', q: '题H', cat: 'c1', createdBy: 'u1', createdTime: T0 - 100,
+        answers: { u1: { text: '我的回答', time: T0 - 100 } },
+        replies: []
+    });
+    evalc('truthState._histPreMark = _truthSeenTs()');
+    // 双方各发一条回复（当时昵称：u1=阿栗 / u2=甜甜），u1 回复的目标是 u2 的回复
+    evalc('truthSetReply("rec_h", "ans_u1")');
+    els['truthReplyInput_rec_h'].value = 'u1 的旧回复';
+    evalc('truthSendReply("rec_h")');
+    const rp2id = 'rph2';
+    S.appData.truthQA[0].replies.push({ id: rp2id, userId: 'u2', userName: '甜甜', text: 'u2 的旧回复', time: T0 + 50 });
+    const rp1id = S.appData.truthQA[0].replies[0].id;
+    evalc('truthSetReply("rec_h", "' + rp2id + '")');
+    assert(evalc('truthState.reply.toName') === '甜甜', '改名前回复目标名 = 当时昵称（甜甜）');
+    els['truthReplyInput_rec_h'].value = '回复u2的那条';
+    evalc('truthSendReply("rec_h")');
+    const myRt = S.appData.truthQA[0].replies.find(x => x && x.text === '回复u2的那条');
+    assert(myRt && myRt.replyTo && myRt.replyTo.name === '甜甜', 'replyTo 快照照旧存发送时名字（作回退用）');
+    // 双方改名：u1 阿栗→栗子酱，u2 甜甜→糖糖（对应设置页保存昵称的写法）
+    S.appData.users.u1.nickname = '栗子酱';
+    S.appData.users.u2.nickname = '糖糖';
+    evalc('truthRenderHistory()');
+    const h = els['truthHistoryList'].innerHTML;
+    assert(h.indexOf('栗子酱') >= 0, '历史渲染显示 u1 改后的昵称「栗子酱」');
+    assert(h.indexOf('糖糖') >= 0, '历史渲染显示 u2 改后的昵称「糖糖」');
+    assert(h.indexOf('阿栗') < 0, '不再显示 u1 旧昵称「阿栗」');
+    assert(h.indexOf('甜甜') < 0, '不再显示 u2 旧昵称「甜甜」（含 ↩ 回复 @ 行）');
+    assert(h.indexOf('↩ 回复 @糖糖') >= 0, '回复目标行显示改后昵称「↩ 回复 @糖糖」');
+    // 点「回复」目标也是当前昵称
+    evalc('truthSetReply("rec_h", "' + rp2id + '")');
+    assert(evalc('truthState.reply.toName') === '糖糖', '改名后点回复目标名 = 当前昵称（糖糖）');
+    // 用户记录丢失时的回退：快照名仍能显示，不出空白
+    const ghost = { id: 'rph9', userId: 'ux', userName: '故人', text: '用户已不在', time: T0 + 60 };
+    S.appData.truthQA[0].replies.push(ghost);
+    evalc('truthRenderHistory()');
+    assert(els['truthHistoryList'].innerHTML.indexOf('故人') >= 0, '用户记录不在时回退快照名「故人」');
+    // 回答卡片本来就取当前昵称（回归确认）
+    assert(els['truthHistoryList'].innerHTML.indexOf('栗子酱') >= 0, '回答卡片显示当前昵称不受影响');
+}
+
 console.log('');
 console.log('结果: ' + pass + ' 通过, ' + fail + ' 失败');
 process.exit(fail ? 1 : 0);
